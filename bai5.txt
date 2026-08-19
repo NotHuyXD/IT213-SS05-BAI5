@@ -1,0 +1,250 @@
+================================================================================
+BÁO CÁO NỘP BÀI TẬP 5: THIẾT KẾ TRỢ LÝ ẢO TRA CỨU CRM & ÁP DỤNG VOUCHER TỰ ĐỘNG
+================================================================================
+
+--------------------------------------------------------------------------------
+1. MÔ TẢ BỐI CẢNH & PHÂN TÍCH GIẢI PHÁP CHỊU LỖI (DEFENSIVE DESIGN)
+--------------------------------------------------------------------------------
+- Bối cảnh nghiệp vụ: Trợ lý ảo R-Hotels hỗ trợ khách hàng tra cứu mã giảm giá khả dụng trong CRM và tự động áp dụng mã ưu đãi nhất vào hóa đơn đặt phòng.
+- Giải pháp chịu lỗi nghiệp vụ (Fault Tolerance):
+  + Các công cụ Java (@Tool) KHÔNG ném (throw) RuntimeException ra ngoài khi gặp lỗi nghiệp vụ (ví dụ: hóa đơn đã thanh toán, mã voucher hết hạn, không tìm thấy khách hàng).
+  + Thay vào đó, Tool luôn trả về một DTO Response chứa các trường thông tin chuẩn hóa: `success` (boolean), `message` (String), và dữ liệu liên quan.
+  + Nhờ đó, Spring AI chuyển kết quả phản hồi lỗi an toàn về cho LLM. LLM sẽ đọc `message` lỗi và giải thích lại cho khách hàng bằng ngôn ngữ tự nhiên một cách lịch sự, tránh crash hệ thống hoặc trả về lỗi 500 Internal Server Error.
+
+--------------------------------------------------------------------------------
+2. SƠ ĐỒ LUỒNG XỬ LÝ DỮ LIỆU (ASCII FLOW DIAGRAM)
+--------------------------------------------------------------------------------
+
++--------------+             +----------------------+             +-----------------------+
+|  Khách hàng  | --(Chat)--> | REST Chat Controller | --(Prompt)->| ChatClient + Memory   |
++--------------+             +----------------------+             +-----------------------+
+                                                                              |
+                                                                    Check identity in Memory
+                                                                              |
+                                                          +-------------------+-------------------+
+                                                          | (Đã có Customer ID)                   | (Chưa có ID)
+                                                          v                                       v
+                                              +-----------------------+               +-----------------------+
+                                              | LLM quyết định gọi    |               | Yêu cầu KH cung cấp   |
+                                              | Tool 1                |               | Số ĐT/Mã KH           |
+                                              +-----------------------+               +-----------------------+
+                                                          |
+                                                          v
+                                              +-----------------------+
+                                              | Tool 1:               |
+                                              | getCustomerVouchers() |
+                                              +-----------------------+
+                                                          |
+                                             Trả về danh sách Vouchers
+                                                          |
+                                                          v
+                                              +-----------------------+
+                                              | LLM Phân tích & Chọn  |
+                                              | Voucher tốt nhất      |
+                                              +-----------------------+
+                                                          |
+                                                          v
+                                              +-----------------------+
+                                              | Tool 2:               |
+                                              | applyVoucherToInvoice |
+                                              +-----------------------+
+                                                          |
+                                                Cập nhật Database
+                                                          |
+                                                          v
++--------------+             +----------------------+     |
+| Khách hàng   | <--(Text)-- | AI Tổng hợp câu trả  | <---+
+| (Nhận câu TL)|             | lời tự nhiên         |
++--------------+             +----------------------+
+
+
+--------------------------------------------------------------------------------
+3. MÃ NGUỒN JAVA TRIỂN KHAI (DTOs, SERVICE TOOLS, REST CONTROLLER)
+--------------------------------------------------------------------------------
+
+// ==========================================
+// FILE 1: DTO Records
+// ==========================================
+package com.rhotels.crm.dto;
+
+import java.util.List;
+
+public class CrmDtos {
+
+    public record VoucherInfo(
+        String voucherCode,
+        double discountPercent,
+        String description,
+        boolean isValid
+    ) {}
+
+    public record GetVouchersRequest(
+        String customerId
+    ) {}
+
+    public record GetVouchersResponse(
+        boolean success,
+        String message,
+        List<VoucherInfo> vouchers
+    ) {}
+
+    public record ApplyVoucherRequest(
+        String invoiceId,
+        String voucherCode
+    ) {}
+
+    public record ApplyVoucherResponse(
+        boolean success,
+        String message,
+        String invoiceId,
+        double originalAmount,
+        double finalAmount
+    ) {}
+}
+
+
+// ==========================================
+// FILE 2: Tool Service
+// ==========================================
+package com.rhotels.crm.service;
+
+import com.rhotels.crm.dto.CrmDtos.*;
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.List;
+
+@Service
+public class CrmVoucherToolService {
+
+    @Tool(description = "Truy vấn danh sách các mã giảm giá (voucher) còn hạn của khách hàng dựa vào Mã khách hàng (customerId).")
+    public GetVouchersResponse getCustomerVouchers(
+            @ToolParam(description = "Mã khách hàng, ví dụ: KH888") GetVouchersRequest request) {
+        
+        // Kiểm tra dữ liệu đầu vào phòng thủ
+        if (request == null || request.customerId() == null || request.customerId().trim().isEmpty()) {
+            return new GetVouchersResponse(false, "Mã khách hàng không hợp lệ hoặc bị trống.", List.of());
+        }
+
+        try {
+            // Giả lập truy vấn CRM Database
+            if ("KH888".equalsIgnoreCase(request.customerId())) {
+                List<VoucherInfo> vouchers = List.of(
+                    new VoucherInfo("VIP20", 20.0, "Giảm 20% cho khách hàng VIP", true),
+                    new VoucherInfo("WELCOME10", 10.0, "Giảm 10% cho khách hàng mới", true)
+                );
+                return new GetVouchersResponse(true, "Truy vấn danh sách voucher thành công.", vouchers);
+            } else {
+                return new GetVouchersResponse(false, "Không tìm thấy thông tin khách hàng " + request.customerId(), List.of());
+            }
+        } catch (Exception e) {
+            // Phòng thủ exception hệ thống, không throw exception
+            return new GetVouchersResponse(false, "Lỗi hệ thống CRM khi tra cứu voucher: " + e.getMessage(), List.of());
+        }
+    }
+
+    @Tool(description = "Áp dụng mã giảm giá vào hóa đơn đặt phòng trong cơ sở dữ liệu hệ thống lữ hành.")
+    public ApplyVoucherResponse applyVoucherToInvoice(
+            @ToolParam(description = "Mã hóa đơn và mã voucher cần áp dụng") ApplyVoucherRequest request) {
+        
+        // Kiểm tra phòng thủ tham số
+        if (request == null || request.invoiceId() == null || request.voucherCode() == null) {
+            return new ApplyVoucherResponse(false, "Thông tin hóa đơn hoặc mã voucher không đầy đủ.", null, 0, 0);
+        }
+
+        try {
+            // Kiểm tra trạng thái hóa đơn (Giả lập kiểm tra DB)
+            if ("HD999_PAID".equalsIgnoreCase(request.invoiceId())) {
+                return new ApplyVoucherResponse(false, "Hóa đơn " + request.invoiceId() + " đã được thanh toán trước đó, không thể áp dụng voucher.", request.invoiceId(), 1000000, 1000000);
+            }
+
+            if (!"HD999".equalsIgnoreCase(request.invoiceId())) {
+                return new ApplyVoucherResponse(false, "Không tìm thấy mã hóa đơn " + request.invoiceId(), request.invoiceId(), 0, 0);
+            }
+
+            // Xử lý áp dụng voucher thành công
+            double originalAmount = 2000000.0; // 2,000,000 VND
+            double discountPercent = "VIP20".equalsIgnoreCase(request.voucherCode()) ? 0.20 : 0.10;
+            double finalAmount = originalAmount * (1 - discountPercent);
+
+            // Cập nhật CSDL ở đây...
+
+            return new ApplyVoucherResponse(
+                true, 
+                "Áp dụng thành công mã " + request.voucherCode() + " cho hóa đơn " + request.invoiceId(),
+                request.invoiceId(),
+                originalAmount,
+                finalAmount
+            );
+
+        } catch (Exception e) {
+            // Phòng thủ lỗi runtime
+            return new ApplyVoucherResponse(false, "Lỗi khi cập nhật hóa đơn: " + e.getMessage(), request.invoiceId(), 0, 0);
+        }
+    }
+}
+
+
+// ==========================================
+// FILE 3: REST Controller với ChatMemory
+// ==========================================
+package com.rhotels.crm.controller;
+
+import com.rhotels.crm.service.CrmVoucherToolService;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.memory.InMemoryChatMemory;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/crm")
+public class CrmAgentController {
+
+    private final ChatClient chatClient;
+
+    public CrmAgentController(ChatClient.Builder builder, CrmVoucherToolService crmToolService) {
+        this.chatClient = builder
+                .defaultSystem("""
+                    Bạn là Trợ lý chăm sóc khách hàng và tra cứu CRM tự động của R-Hotels.
+                    Nhiệm vụ của bạn:
+                    1. Kiểm tra xem người dùng đã cung cấp Customer ID (ví dụ: KH888) trong trò chuyện chưa. Nếu chưa có, hãy chủ động hỏi khách hàng.
+                    2. Khi có Customer ID, gọi tool 'getCustomerVouchers' để lấy danh sách mã giảm giá.
+                    3. Phân tích và tự động chọn mã giảm giá tốt nhất (phần trăm giảm cao nhất).
+                    4. Gọi tool 'applyVoucherToInvoice' để áp dụng mã đó cho hóa đơn của khách hàng.
+                    5. Tổng hợp kết quả phản hồi thân thiện, tự nhiên cho khách hàng.
+                    """)
+                .defaultTools(crmToolService)
+                .defaultAdvisors(new MessageChatMemoryAdvisor(new InMemoryChatMemory()))
+                .build();
+    }
+
+    @PostMapping("/chat")
+    public String chat(@RequestParam String chatId, @RequestBody String userMessage) {
+        return chatClient.prompt()
+                .user(userMessage)
+                .advisors(advisorSpec -> advisorSpec.param(MessageChatMemoryAdvisor.CHAT_MEMORY_CONVERSATION_ID_KEY, chatId))
+                .call()
+                .content();
+    }
+}
+
+
+--------------------------------------------------------------------------------
+4. PHÂN TÍCH KỸ THUẬT CHUYÊN SÂU VỀ LUỒNG GỌI TOOL LIÊN TIẾP (TOOL CHAINING)
+--------------------------------------------------------------------------------
+Cơ chế chuỗi công cụ (Tool Chaining) trong Spring AI hoạt động theo quy trình tương tác nhiều bước (Multi-turn Tool Execution Loop) giữa Spring AI Framework và Model LLM:
+
+1. Trích xuất thông tin & Gọi Tool 1:
+   - Khi nhận prompt yêu cầu áp dụng voucher cho hóa đơn HD999, LLM nhận diện cần có Customer ID. Thông qua `ChatMemory`, nếu tìm thấy Customer ID (KH888), LLM tạo JSON response với yêu cầu gọi tool `getCustomerVouchers(customerId="KH888")`.
+   - Spring AI bắt sự kiện gọi công cụ này, thực thi phương thức Java tương ứng và nhận về `GetVouchersResponse` (chứa mã VIP20 giảm 20% và WELCOME10 giảm 10%).
+
+2. Truyền dữ liệu tự động giữa hai Tool (Tool-to-Tool Context Transfer):
+   - Spring AI đóng gói phản hồi của Tool 1 thành một `ToolResponseMessage` và tự động đính kèm vào lịch sử ngữ cảnh cuộc trò chuyện gửi ngược lại cho LLM.
+   - LLM đọc kết quả trả về từ Tool 1, tự suy luận so sánh 20% > 10% và chọn mã "VIP20" là mã tốt nhất.
+   - Không cần code Java truyền thủ công, LLM tự động trích xuất tham số `voucherCode = "VIP20"` từ kết quả Tool 1 kết hợp với `invoiceId = "HD999"` từ câu hỏi gốc của user để tạo yêu cầu gọi Tool 2: `applyVoucherToInvoice(invoiceId="HD999", voucherCode="VIP20")`.
+
+3. Thực thi Tool 2 & Hoàn tất chuỗi:
+   - Spring AI thực thi Tool 2 và cập nhật DB, trả kết quả `ApplyVoucherResponse` cho LLM.
+   - LLM nhận kết quả cuối cùng, tổng hợp văn bản hoàn chỉnh và trả về cho client.
